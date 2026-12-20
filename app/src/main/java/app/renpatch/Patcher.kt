@@ -15,12 +15,12 @@ object Patcher {
     override fun write(b: ByteArray, o: Int, l: Int) { out.write(b, o, l); n += l }
   }
 
-  private val GAME = Regex("^((?:.*/)?game/)(?:script\\.rpyc|options\\.rpyc?|[^/]+\\.rpa)$")
+  private val GAME = Regex("^((?:.*/)?(?:x-)?game/)[^/]+\\.(?:rpyc?|rpa)$")
 
   fun patch(ctx: Context, apk: File, mods: List<Pair<String, () -> InputStream>>, out: File) {
     val zf = ZipFile(apk)
     val prefix = zf.entries().asSequence().mapNotNull { GAME.find(it.name)?.groupValues?.get(1) }.firstOrNull()
-      ?: error("No Ren'Py game folder found in this APK (it may be inside private.mp3 - not supported yet)")
+      ?: error("No game folder. Entries: " + zf.entries().asSequence().map { it.name }.filter { !it.startsWith("res/") && !it.endsWith(".dex") && !it.endsWith(".png") }.take(20).joinToString(", "))
     val replaced = mods.map { prefix + it.first }.toSet()
     val unsigned = File(ctx.cacheDir, "unsigned.apk")
     val cnt = Count(BufferedOutputStream(FileOutputStream(unsigned), 1 shl 16))
