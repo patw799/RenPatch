@@ -17,24 +17,91 @@ object Patcher {
 
   private val GAME = Regex("^((?:.*/)?(?:x-)?game/)[^/]+\\.(?:rpyc?|rpa)$")
 
+  // Ren'Py checks archives in reverse alphabetical order, so a name starting with z... is checked first.
+  const val ARC = "zzzzzz_renpatch.rpa"
+
+  private fun u32(n: Int) = byteArrayOf(n.toByte(), (n shr 8).toByte(), (n shr 16).toByte(), (n shr 24).toByte())
+
+  /** Writes a Ren'Py RPA-3.0 archive (key 0) containing the given files. */
+  private fun buildRpa(files: List<Pair<String, () -> InputStream>>, dest: File) {
+    val names = ArrayList<String>()
+    val offs = ArrayList<Long>()
+    val lens = ArrayList<Long>()
+    RandomAccessFile(dest, "rw").use { raf ->
+      raf.setLength(0)
+      raf.write(ByteArray(34)) // header, filled in at the end
+      val buf = ByteArray(65536)
+      for ((n, open) in files) {
+        val start = raf.filePointer
+        var len = 0L
+        open().use { i -> while (true) { val r = i.read(buf); if (r < 0) break; raf.write(buf, 0, r); len += r } }
+        names.add(n); offs.add(start); lens.add(len)
+      }
+      val indexOffset = raf.filePointer
+      // Pickle protocol 2: {name: [(offset, length)], ...}
+      val p = ByteArrayOutputStream()
+      p.write(0x80); p.write(0x02); p.write(0x7D); p.write(0x28)
+      for (k in names.indices) {
+        val nb = names[k].toByteArray(Charsets.UTF_8)
+        p.write(0x58); p.write(u32(nb.size)); p.write(nb)   // BINUNICODE name
+        p.write(0x5D); p.write(0x28)                         // [ (
+        p.write(0x4A); p.write(u32(offs[k].toInt()))         // offset
+        p.write(0x4A); p.write(u32(lens[k].toInt()))         // length
+        p.write(0x86); p.write(0x65)                         // TUPLE2, APPENDS
+      }
+      p.write(0x75); p.write(0x2E)                           // SETITEMS, STOP
+      val z = ByteArrayOutputStream()
+      DeflaterOutputStream(z).use { it.write(p.toByteArray()) }
+      raf.write(z.toByteArray())
+      raf.seek(0)
+      raf.write(String.format("RPA-3.0 %016x %08x\n", indexOffset, 0).toByteArray())
+    }
+  }
+
+  /** A STORED (uncompressed) zip entry, padded so its data is 4-byte (or 4096 for .so) aligned. */
+  private fun storedEntry(n: String, size: Long, crc: Long, cnt: Count): ZipEntry {
+    val ne = ZipEntry(n).apply { method = ZipEntry.STORED; this.size = size; compressedSize = size; this.crc = crc }
+    val a = if (n.endsWith(".so")) 4096 else 4
+    val base = cnt.n + 30 + n.toByteArray().size
+    if (base % a != 0L) {
+      val m = ((a - (base + 4) % a) % a).toInt()
+      ne.extra = ByteArray(4 + m).also { it[0] = 0x35; it[1] = 0xD9.toByte(); it[2] = (m and 255).toByte(); it[3] = (m shr 8).toByte() }
+    }
+    return ne
+  }
+
   /** progress(stage, done, total). total <= 0 means "unknown, show a spinner". */
   fun patch(
     ctx: Context, apk: File, mods: List<Pair<String, () -> InputStream>>, out: File,
     progress: (String, Int, Int) -> Unit = { _, _, _ -> }
   ): String {
     val zf = ZipFile(apk)
-    val prefix = zf.entries().asSequence().mapNotNull { GAME.find(it.name)?.groupValues?.get(1) }.firstOrNull()
-      ?: error("No game folder. Entries: " + zf.entries().asSequence().map { it.name }.filter { !it.startsWith("res/") && !it.endsWith(".dex") && !it.endsWith(".png") }.take(20).joinToString(", "))
+    val entryNames = zf.entries().asSequence().map { it.name }.toSet()
+    val prefix = entryNames.mapNotNull { GAME.find(it)?.groupValues?.get(1) }.firstOrNull()
+      ?: error("No game folder. Entries: " + entryNames.filter { !it.startsWith("res/") && !it.endsWith(".dex") && !it.endsWith(".png") }.take(20).joinToString(", "))
 
     // Ren'Py looks files up in the APK with an "x-" on every path component
     // (game/script.rpyc is stored as assets/x-game/x-script.rpyc). Split-pack APKs use plain names.
     val xnames = prefix.endsWith("x-game/")
     fun apkName(n: String) = if (xnames) n.split("/").joinToString("/") { "x-$it" } else n
 
-    val replaced = mods.map { prefix + apkName(it.first) }.toSet()
-    var nReplaced = 0
-    val rpas = zf.entries().asSequence().count { it.name.startsWith(prefix) && it.name.endsWith(".rpa") }
-    val total = zf.size() + mods.size
+    // Loose mod files go into one generated archive that Ren'Py checks before the game's own archives.
+    // Mods that are already .rpa/.rpi archives are added as they are.
+    val rpaMods = mods.filter { it.first.endsWith(".rpa", true) || it.first.endsWith(".rpi", true) }
+    val loose = mods.filter { m -> rpaMods.none { it.first == m.first } }
+    val arcFile = File(ctx.cacheDir, "renpatch.rpa")
+    val toAdd = ArrayList<Pair<String, () -> InputStream>>(rpaMods)
+    if (loose.isNotEmpty()) {
+      progress("Building mod archive", 0, 0)
+      buildRpa(loose, arcFile)
+      toAdd.add(ARC to { arcFile.inputStream() })
+    }
+
+    val replaced = toAdd.map { prefix + apkName(it.first) }.toSet()
+    val gameArchives = entryNames.filter { it.startsWith(prefix) && it.endsWith(".rpa") && it !in replaced }
+      .map { it.removePrefix(prefix) }
+    val overrides = loose.count { (prefix + apkName(it.first)) in entryNames }
+    val total = zf.size() + toAdd.size
     var done = 0
 
     val unsigned = File(ctx.cacheDir, "unsigned.apk")
@@ -45,31 +112,29 @@ object Patcher {
         done++
         if (done % 20 == 0) progress("Copying APK contents", done, total)
         val n = e.name
-        if (n in replaced) { nReplaced++; continue }
-        if (e.isDirectory) continue
+        if (n in replaced || e.isDirectory) continue
         if (n.startsWith("META-INF/") && Regex(".*\\.(SF|RSA|DSA|EC)$|.*MANIFEST\\.MF$").matches(n)) continue
-        if (e.method == ZipEntry.STORED) {
-          val ne = ZipEntry(n).apply { method = ZipEntry.STORED; size = e.size; compressedSize = e.size; crc = e.crc }
-          val a = if (n.endsWith(".so")) 4096 else 4
-          val base = cnt.n + 30 + n.toByteArray().size
-          if (base % a != 0L) {
-            val m = ((a - (base + 4) % a) % a).toInt()
-            ne.extra = ByteArray(4 + m).also { it[0] = 0x35; it[1] = 0xD9.toByte(); it[2] = (m and 255).toByte(); it[3] = (m shr 8).toByte() }
-          }
-          zos.putNextEntry(ne)
-        } else zos.putNextEntry(ZipEntry(n))
+        if (e.method == ZipEntry.STORED) zos.putNextEntry(storedEntry(n, e.size, e.crc, cnt))
+        else zos.putNextEntry(ZipEntry(n))
         zf.getInputStream(e).use { it.copyTo(zos) }
         zos.closeEntry()
       }
-      for ((name, open) in mods) {
+      for ((name, open) in toAdd) {
         done++
         progress("Adding mod files", done, total)
-        zos.putNextEntry(ZipEntry(prefix + apkName(name)))
+        val crc = CRC32()
+        var size = 0L
+        open().use { i ->
+          val b = ByteArray(65536)
+          while (true) { val r = i.read(b); if (r < 0) break; crc.update(b, 0, r); size += r }
+        }
+        zos.putNextEntry(storedEntry(prefix + apkName(name), size, crc.value, cnt))
         open().use { it.copyTo(zos) }
         zos.closeEntry()
       }
     }
     zf.close()
+    arcFile.delete()
 
     progress("Signing APK (can take a minute)", 0, 0)
     val pw = "android".toCharArray()
@@ -80,7 +145,8 @@ object Patcher {
     unsigned.delete()
 
     return "Game folder in APK: $prefix\n" +
-      "Mod files written: ${mods.size} (replaced $nReplaced existing, ${mods.size - nReplaced} new)\n" +
-      (if (rpas > 0) "Note: this game has $rpas .rpa archive(s). Ren'Py checks archives before loose APK files, so a mod file with the same name as one inside an .rpa will be ignored. New file names work.\n" else "")
+      "Game's own archives: " + (if (gameArchives.isEmpty()) "none (scripts are loose files)" else gameArchives.joinToString(", ")) + "\n" +
+      (if (loose.isNotEmpty()) "Packed ${loose.size} mod file(s) into $ARC ($overrides share a name with a loose file in the game, ${loose.size - overrides} are new or replace files inside the game's archives)\n" else "") +
+      (if (rpaMods.isNotEmpty()) "Added ${rpaMods.size} mod archive(s) as they are: ${rpaMods.joinToString(", ") { it.first }}\n" else "")
   }
 }
