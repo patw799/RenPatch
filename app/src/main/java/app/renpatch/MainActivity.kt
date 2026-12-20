@@ -36,6 +36,8 @@ class MainActivity : Activity() {
   fun name(u: Uri) = contentResolver.query(u, null, null, null, null)?.use {
     if (it.moveToFirst()) it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)) else null } ?: "file"
   fun mb(f: File) = String.format("%.1f MB", f.length() / 1048576.0)
+  /** Ren'Py only reads script source from a real folder, never from inside an APK or archive. */
+  fun isSource(n: String) = n.endsWith(".rpy", true) || n.endsWith(".rpym", true) || n.endsWith("_ren.py", true)
 
   // ---- status cards -------------------------------------------------------------------------
 
@@ -46,7 +48,7 @@ class MainActivity : Activity() {
     apkInfo.setBackgroundColor(if (loaded) 0xFFC8F0CF.toInt() else 0xFFE6E6E6.toInt())
 
     modInfo.text = if (mods.isNotEmpty())
-      "MOD FILES LOADED: ${mods.size}\n" + mods.take(8).joinToString("\n") { "  - " + it.first } +
+      "MOD FILES LOADED: ${mods.size}\n" + mods.take(8).joinToString("\n") { "  - " + it.first + (if (isSource(it.first)) "   (source: ignored by Method A)" else "") } +
         (if (mods.size > 8) "\n  ...and ${mods.size - 8} more" else "")
       else "NO MOD FILES LOADED\nTap button 2"
     modInfo.setBackgroundColor(if (mods.isNotEmpty()) 0xFFC8E0F5.toInt() else 0xFFE6E6E6.toInt())
@@ -101,6 +103,8 @@ class MainActivity : Activity() {
     btn("4. Uninstall original game (Method A)") {
       pkg?.let { startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:$it"))) } ?: say("Pick the APK first") }
     btn("5. Install patched APK (Method A)") { install() }
+    btn("Diagnose APK (print how the game is packaged)") {
+      if (apkLabel == null) say("Pick the APK first (button 1)") else work("Reading APK...") { say(Diag.run(apk)) } }
     btn("Method B: copy mods into game folder (Android 12-)") {
       if (mods.isEmpty()) say("Pick mods first (button 2)")
       else { say("Choose Android/data/<package>/files/game"); startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 3) } }
@@ -149,40 +153,4 @@ class MainActivity : Activity() {
     val dir = File(cacheDir, "mods").apply { mkdirs() }
     ZipInputStream(contentResolver.openInputStream(u)!!).use { z ->
       generateSequence { z.nextEntry }.forEach { e ->
-        if (e.isDirectory || e.name.contains("..")) return@forEach
-        val rel = e.name.removePrefix("game/")
-        val f = File(dir, rel.replace('/', '_')).also { it.parentFile!!.mkdirs() }
-        f.outputStream().use { z.copyTo(it) }
-        mods += rel to { f.inputStream() }
-      }
-    }
-  }
-
-  fun patch() {
-    if (!apk.exists() || apkLabel == null || mods.isEmpty()) return say("Pick the APK and mods first")
-    work("Patching, this can take a few minutes...") {
-      say(Patcher.patch(this, apk, mods, patched) { stage, done, total -> setProgress(stage, done, total) })
-      say("Done (${mb(patched)}). Now uninstall the original (4), then install (5).")
-    }
-  }
-
-  fun install() {
-    if (!patched.exists()) return say("Patch first")
-    val pi = packageManager.packageInstaller
-    val id = pi.createSession(PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL))
-    pi.openSession(id).use { s ->
-      patched.inputStream().use { i -> s.openWrite("p", 0, patched.length()).use { o -> i.copyTo(o); s.fsync(o) } }
-      s.commit(PendingIntent.getBroadcast(this, id, Intent(ACT).setPackage(packageName), PendingIntent.FLAG_MUTABLE).intentSender)
-    }
-  }
-
-  fun copyToTree(tree: Uri) {
-    val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-    for ((n, open) in mods) {
-      val doc = DocumentsContract.createDocument(contentResolver, parent, "application/octet-stream", n.substringAfterLast('/'))
-      if (doc == null) { say("Could not write $n"); continue }
-      open().use { i -> contentResolver.openOutputStream(doc)!!.use { i.copyTo(it) } }
-      say("Copied $n")
-    }
-  }
-}
+        if (e.isDirectory || e.name.contains("..") || e.name.startsWith("__MACOSX") || e.name.endsWith
