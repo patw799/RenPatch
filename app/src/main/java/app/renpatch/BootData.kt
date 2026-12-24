@@ -1,0 +1,47 @@
+package app.renpatch
+
+/** Precompiled bootstrap script (Ren'Py 8 .rpyc). Bundled into patched games that carry .rpy mods. */
+object BootData {
+  const val B64 =
+    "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"
+}
